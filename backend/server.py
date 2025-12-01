@@ -1146,8 +1146,99 @@ async def get_access_points(location_id: str, current_user: dict = Depends(get_c
 
 @api_router.post("/access-points/{point_id}/open")
 async def open_access_point(point_id: str, current_user: dict = Depends(get_current_user)):
-    \"\"\"Mock gate opening\"\"\"\n    result = await db.access_points.update_one(\n        {"id": point_id},\n        {\"$set\": {\n            \"is_open\": True,\n            \"last_activity\": datetime.now(timezone.utc).isoformat()\n        }}\n    )\n    if result.modified_count == 0:\n        raise HTTPException(status_code=404, detail=\"Access point not found\")\n    return {\"message\": \"Gate opened successfully\", \"status\": \"open\"}\n\n@api_router.post("/access-points/{point_id}/close")
-async def close_access_point(point_id: str, current_user: dict = Depends(get_current_user)):\n    \"\"\"Mock gate closing\"\"\"\n    result = await db.access_points.update_one(\n        {"id": point_id},\n        {\"$set\": {\n            \"is_open\": False,\n            \"last_activity\": datetime.now(timezone.utc).isoformat()\n        }}\n    )\n    if result.modified_count == 0:\n        raise HTTPException(status_code=404, detail=\"Access point not found\")\n    return {\"message\": \"Gate closed successfully\", \"status\": \"closed\"}\n\n# ============ SMART SENSORS ============\n\nclass SensorCreate(BaseModel):\n    location_id: str\n    name: str\n    type: str = \"occupancy\"  # occupancy, motion, ultrasonic, camera\n    x_coordinate: float = 0.0\n    y_coordinate: float = 0.0\n\nclass Sensor(BaseModel):\n    model_config = ConfigDict(extra=\"ignore\")\n    id: str\n    location_id: str\n    name: str\n    type: str\n    x_coordinate: float\n    y_coordinate: float\n    status: str = \"active\"  # active, inactive, error\n    last_reading: Optional[str] = None\n    battery_level: Optional[int] = 100\n    created_at: str\n\n@api_router.post(\"/sensors\", response_model=Sensor)\nasync def create_sensor(sensor_data: SensorCreate, current_user: dict = Depends(get_current_user)):\n    sensor = {\n        \"id\": str(uuid.uuid4()),\n        \"location_id\": sensor_data.location_id,\n        \"name\": sensor_data.name,\n        \"type\": sensor_data.type,\n        \"x_coordinate\": sensor_data.x_coordinate,\n        \"y_coordinate\": sensor_data.y_coordinate,\n        \"status\": \"active\",\n        \"last_reading\": datetime.now(timezone.utc).isoformat(),\n        \"battery_level\": 100,\n        \"created_at\": datetime.now(timezone.utc).isoformat()\n    }\n    await db.sensors.insert_one(sensor)\n    return sensor\n\n@api_router.get(\"/sensors/{location_id}\", response_model=List[Sensor])\nasync def get_sensors(location_id: str, current_user: dict = Depends(get_current_user)):\n    sensors = await db.sensors.find({\"location_id\": location_id}, {\"_id\": 0}).to_list(1000)\n    return sensors\n\n@api_router.post(\"/sensors/{sensor_id}/toggle\")\nasync def toggle_sensor(sensor_id: str, current_user: dict = Depends(get_current_user)):\n    \"\"\"Mock sensor status toggle\"\"\"\n    sensor = await db.sensors.find_one({\"id\": sensor_id})\n    if not sensor:\n        raise HTTPException(status_code=404, detail=\"Sensor not found\")\n    \n    new_status = \"inactive\" if sensor[\"status\"] == \"active\" else \"active\"\n    await db.sensors.update_one(\n        {\"id\": sensor_id},\n        {\"$set\": {\n            \"status\": new_status,\n            \"last_reading\": datetime.now(timezone.utc).isoformat()\n        }}\n    )\n    return {\"message\": f\"Sensor {new_status}\", \"status\": new_status}\n\n# ============ PUBLIC ROUTES ============\n\n@api_router.get(\"/public/locations\", response_model=List[ParkingLocation])\nasync def get_public_locations():\n    locations = await db.parking_locations.find({}, {\"_id\": 0}).to_list(1000)\n    return locations
+    """Mock gate opening"""
+    result = await db.access_points.update_one(
+        {"id": point_id},
+        {"$set": {
+            "is_open": True,
+            "last_activity": datetime.now(timezone.utc).isoformat()
+        }}
+    )
+    if result.modified_count == 0:
+        raise HTTPException(status_code=404, detail="Access point not found")
+    return {"message": "Gate opened successfully", "status": "open"}
+
+@api_router.post("/access-points/{point_id}/close")
+async def close_access_point(point_id: str, current_user: dict = Depends(get_current_user)):
+    """Mock gate closing"""
+    result = await db.access_points.update_one(
+        {"id": point_id},
+        {"$set": {
+            "is_open": False,
+            "last_activity": datetime.now(timezone.utc).isoformat()
+        }}
+    )
+    if result.modified_count == 0:
+        raise HTTPException(status_code=404, detail="Access point not found")
+    return {"message": "Gate closed successfully", "status": "closed"}
+
+# ============ SMART SENSORS ============
+
+class SensorCreate(BaseModel):
+    location_id: str
+    name: str
+    type: str = "occupancy"  # occupancy, motion, ultrasonic, camera
+    x_coordinate: float = 0.0
+    y_coordinate: float = 0.0
+
+class Sensor(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str
+    location_id: str
+    name: str
+    type: str
+    x_coordinate: float
+    y_coordinate: float
+    status: str = "active"  # active, inactive, error
+    last_reading: Optional[str] = None
+    battery_level: Optional[int] = 100
+    created_at: str
+
+@api_router.post("/sensors", response_model=Sensor)
+async def create_sensor(sensor_data: SensorCreate, current_user: dict = Depends(get_current_user)):
+    sensor = {
+        "id": str(uuid.uuid4()),
+        "location_id": sensor_data.location_id,
+        "name": sensor_data.name,
+        "type": sensor_data.type,
+        "x_coordinate": sensor_data.x_coordinate,
+        "y_coordinate": sensor_data.y_coordinate,
+        "status": "active",
+        "last_reading": datetime.now(timezone.utc).isoformat(),
+        "battery_level": 100,
+        "created_at": datetime.now(timezone.utc).isoformat()
+    }
+    await db.sensors.insert_one(sensor)
+    return sensor
+
+@api_router.get("/sensors/{location_id}", response_model=List[Sensor])
+async def get_sensors(location_id: str, current_user: dict = Depends(get_current_user)):
+    sensors = await db.sensors.find({"location_id": location_id}, {"_id": 0}).to_list(1000)
+    return sensors
+
+@api_router.post("/sensors/{sensor_id}/toggle")
+async def toggle_sensor(sensor_id: str, current_user: dict = Depends(get_current_user)):
+    """Mock sensor status toggle"""
+    sensor = await db.sensors.find_one({"id": sensor_id})
+    if not sensor:
+        raise HTTPException(status_code=404, detail="Sensor not found")
+    
+    new_status = "inactive" if sensor["status"] == "active" else "active"
+    await db.sensors.update_one(
+        {"id": sensor_id},
+        {"$set": {
+            "status": new_status,
+            "last_reading": datetime.now(timezone.utc).isoformat()
+        }}
+    )
+    return {"message": f"Sensor {new_status}", "status": new_status}
+
+# ============ PUBLIC ROUTES ============
+
+@api_router.get("/public/locations", response_model=List[ParkingLocation])
+async def get_public_locations():
+    locations = await db.parking_locations.find({}, {"_id": 0}).to_list(1000)
+    return locations
 
 @api_router.get("/public/locations/{location_id}/availability")
 async def get_public_availability(location_id: str):
