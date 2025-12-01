@@ -14,6 +14,7 @@ import CustomerLoginPage from "./pages/CustomerLoginPage";
 import CustomerPortalPage from "./pages/CustomerPortalPage";
 import ParkingMapPage from "./pages/ParkingMapPage";
 import RFIDScanSimulator from "./pages/RFIDScanSimulator";
+import BlueprintViewer from "./pages/BlueprintViewer";
 import { Toaster } from "@/components/ui/sonner";
 
 function App() {
