@@ -1,4 +1,4 @@
-from fastapi import FastAPI, APIRouter, HTTPException, Depends, status
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, status, UploadFile, File
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
@@ -12,6 +12,7 @@ import uuid
 from datetime import datetime, timezone, timedelta
 import jwt
 from passlib.context import CryptContext
+import math
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -61,6 +62,42 @@ class User(BaseModel):
     role: str
     created_at: str
 
+class CustomerRegister(BaseModel):
+    name: str
+    email: EmailStr
+    password: str
+    phone: str
+
+class CustomerLogin(BaseModel):
+    email: EmailStr
+    password: str
+
+class CustomerResponse(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str
+    name: str
+    email: str
+    phone: str
+    created_at: str
+
+class VehicleCreate(BaseModel):
+    license_plate: str
+    rfid_tag: str
+    make: Optional[str] = None
+    model: Optional[str] = None
+    color: Optional[str] = None
+
+class Vehicle(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str
+    customer_id: str
+    license_plate: str
+    rfid_tag: str
+    make: Optional[str] = None
+    model: Optional[str] = None
+    color: Optional[str] = None
+    created_at: str
+
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str
@@ -80,6 +117,8 @@ class ParkingLocationCreate(BaseModel):
     city: str
     country: str
     total_spaces: int = 500
+    floors: int = 1
+    zones_per_floor: int = 4
 
 class ParkingLocation(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -91,16 +130,40 @@ class ParkingLocation(BaseModel):
     country: str
     total_spaces: int
     occupied_spaces: int = 0
+    floors: int = 1
+    zones_per_floor: int = 4
     created_at: str
+
+class ParkingSpaceUpdate(BaseModel):
+    floor: Optional[int] = None
+    zone: Optional[str] = None
+    x_coordinate: Optional[float] = None
+    y_coordinate: Optional[float] = None
 
 class ParkingSpace(BaseModel):
     model_config = ConfigDict(extra="ignore")
     id: str
     location_id: str
     space_number: int
+    floor: int = 1
+    zone: str = "A"
+    x_coordinate: float = 0.0
+    y_coordinate: float = 0.0
     is_occupied: bool = False
     vehicle_number: Optional[str] = None
+    customer_id: Optional[str] = None
     status: str = "available"  # available, occupied, reserved, maintenance
+
+class RFIDScanRequest(BaseModel):
+    rfid_tag: str
+    location_id: str
+    scan_type: str = "entry"  # entry or exit
+
+class RFIDScanResponse(BaseModel):
+    success: bool
+    message: str
+    space_assigned: Optional[dict] = None
+    navigation: Optional[dict] = None
 
 class CustomerCreate(BaseModel):
     name: str
@@ -149,6 +212,7 @@ class EntryExitLog(BaseModel):
     location_id: str
     space_id: str
     vehicle_number: str
+    customer_id: Optional[str] = None
     entry_time: str
     exit_time: Optional[str] = None
     duration: Optional[int] = None  # in minutes
@@ -199,6 +263,14 @@ async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(s
     token = credentials.credentials
     payload = decode_jwt_token(token)
     return payload
+
+def calculate_distance(x1: float, y1: float, x2: float, y2: float) -> float:
+    """Calculate Euclidean distance between two points"""
+    return math.sqrt((x2 - x1) ** 2 + (y2 - y1) ** 2)
+
+def get_zone_name(zone_number: int) -> str:
+    """Convert zone number to letter (0->A, 1->B, etc.)"""
+    return chr(65 + zone_number)
 
 # ============ AUTH ROUTES ============
 
@@ -259,6 +331,348 @@ async def login(login_data: LoginRequest):
             tenant_id=user["tenant_id"]
         )
 
+# ============ CUSTOMER AUTH ROUTES ============
+
+@api_router.post("/auth/customer/register", response_model=LoginResponse)
+async def register_customer(customer_data: CustomerRegister):
+    # Check if customer exists
+    existing = await db.customers.find_one({"email": customer_data.email})
+    if existing:
+        raise HTTPException(status_code=400, detail="Email already registered")
+    
+    customer = {
+        "id": str(uuid.uuid4()),
+        "name": customer_data.name,
+        "email": customer_data.email,
+        "phone": customer_data.phone,
+        "password_hash": hash_password(customer_data.password),
+        "created_at": datetime.now(timezone.utc).isoformat()
+    }
+    
+    await db.customers.insert_one(customer)
+    
+    token = create_jwt_token({"id": customer["id"], "email": customer["email"], "type": "customer"})
+    
+    return LoginResponse(
+        token=token,
+        user_type="customer",
+        id=customer["id"],
+        name=customer["name"],
+        email=customer["email"]
+    )
+
+@api_router.post("/auth/customer/login", response_model=LoginResponse)
+async def customer_login(login_data: CustomerLogin):
+    customer = await db.customers.find_one({"email": login_data.email})
+    if not customer or not verify_password(login_data.password, customer["password_hash"]):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    
+    token = create_jwt_token({"id": customer["id"], "email": customer["email"], "type": "customer"})
+    return LoginResponse(
+        token=token,
+        user_type="customer",
+        id=customer["id"],
+        name=customer["name"],
+        email=customer["email"]
+    )
+
+@api_router.get("/customers/me", response_model=CustomerResponse)
+async def get_current_customer(current_user: dict = Depends(get_current_user)):
+    if current_user.get("type") != "customer":
+        raise HTTPException(status_code=403, detail="Not authorized")
+    
+    customer = await db.customers.find_one({"id": current_user["id"]}, {"_id": 0, "password_hash": 0})
+    if not customer:
+        raise HTTPException(status_code=404, detail="Customer not found")
+    return customer
+
+# ============ VEHICLE MANAGEMENT ROUTES ============
+
+@api_router.post("/vehicles", response_model=Vehicle)
+async def create_vehicle(vehicle_data: VehicleCreate, current_user: dict = Depends(get_current_user)):
+    if current_user.get("type") != "customer":
+        raise HTTPException(status_code=403, detail="Only customers can register vehicles")
+    
+    # Check if RFID tag already exists
+    existing = await db.vehicles.find_one({"rfid_tag": vehicle_data.rfid_tag})
+    if existing:
+        raise HTTPException(status_code=400, detail="RFID tag already registered")
+    
+    vehicle = {
+        "id": str(uuid.uuid4()),
+        "customer_id": current_user["id"],
+        "license_plate": vehicle_data.license_plate,
+        "rfid_tag": vehicle_data.rfid_tag,
+        "make": vehicle_data.make,
+        "model": vehicle_data.model,
+        "color": vehicle_data.color,
+        "created_at": datetime.now(timezone.utc).isoformat()
+    }
+    
+    await db.vehicles.insert_one(vehicle)
+    return vehicle
+
+@api_router.get("/vehicles", response_model=List[Vehicle])
+async def get_my_vehicles(current_user: dict = Depends(get_current_user)):
+    if current_user.get("type") != "customer":
+        raise HTTPException(status_code=403, detail="Not authorized")
+    
+    vehicles = await db.vehicles.find({"customer_id": current_user["id"]}, {"_id": 0}).to_list(1000)
+    return vehicles
+
+# ============ RFID SCANNING ROUTES ============
+
+@api_router.post("/rfid/scan", response_model=RFIDScanResponse)
+async def rfid_scan(scan_data: RFIDScanRequest):
+    """Handle RFID scan at entry or exit"""
+    # Find vehicle by RFID tag
+    vehicle = await db.vehicles.find_one({"rfid_tag": scan_data.rfid_tag})
+    if not vehicle:
+        return RFIDScanResponse(
+            success=False,
+            message="RFID tag not registered. Please register your vehicle first."
+        )
+    
+    customer = await db.customers.find_one({"id": vehicle["customer_id"]})
+    location = await db.parking_locations.find_one({"id": scan_data.location_id})
+    
+    if not location:
+        return RFIDScanResponse(success=False, message="Invalid location")
+    
+    if scan_data.scan_type == "entry":
+        # Check if vehicle already has an active entry
+        active_log = await db.entry_exit_logs.find_one({
+            "vehicle_number": vehicle["license_plate"],
+            "location_id": scan_data.location_id,
+            "exit_time": None
+        })
+        
+        if active_log:
+            # Get space info
+            space = await db.parking_spaces.find_one({"id": active_log["space_id"]}, {"_id": 0})
+            return RFIDScanResponse(
+                success=True,
+                message=f"Welcome back! Your vehicle is already parked.",
+                space_assigned={
+                    "space_number": space["space_number"],
+                    "floor": space["floor"],
+                    "zone": space["zone"],
+                    "location": f"Floor {space['floor']}, Zone {space['zone']}, Spot {space['space_number']}"
+                }
+            )
+        
+        # Find nearest available space
+        available_spaces = await db.parking_spaces.find({
+            "location_id": scan_data.location_id,
+            "status": "available",
+            "is_occupied": False
+        }, {"_id": 0}).to_list(1000)
+        
+        if not available_spaces:
+            return RFIDScanResponse(
+                success=False,
+                message="No available parking spaces at this location"
+            )
+        
+        # Assign nearest space (assuming entry point is at 0,0)
+        nearest_space = min(available_spaces, key=lambda s: calculate_distance(0, 0, s["x_coordinate"], s["y_coordinate"]))
+        
+        # Update space status
+        await db.parking_spaces.update_one(
+            {"id": nearest_space["id"]},
+            {"$set": {
+                "is_occupied": True,
+                "vehicle_number": vehicle["license_plate"],
+                "customer_id": vehicle["customer_id"],
+                "status": "occupied"
+            }}
+        )
+        
+        # Update location occupied count
+        await db.parking_locations.update_one(
+            {"id": scan_data.location_id},
+            {"$inc": {"occupied_spaces": 1}}
+        )
+        
+        # Create entry log
+        entry_log = {
+            "id": str(uuid.uuid4()),
+            "location_id": scan_data.location_id,
+            "space_id": nearest_space["id"],
+            "vehicle_number": vehicle["license_plate"],
+            "customer_id": vehicle["customer_id"],
+            "entry_time": datetime.now(timezone.utc).isoformat(),
+            "exit_time": None,
+            "duration": None,
+            "amount": 0,
+            "created_at": datetime.now(timezone.utc).isoformat()
+        }
+        await db.entry_exit_logs.insert_one(entry_log)
+        
+        # Generate navigation instructions
+        directions = f"Proceed to Floor {nearest_space['floor']}, Zone {nearest_space['zone']}. Your parking spot number is {nearest_space['space_number']}."
+        
+        return RFIDScanResponse(
+            success=True,
+            message=f"Welcome {customer['name']}! Parking space assigned.",
+            space_assigned={
+                "space_id": nearest_space["id"],
+                "space_number": nearest_space["space_number"],
+                "floor": nearest_space["floor"],
+                "zone": nearest_space["zone"],
+                "location": f"Floor {nearest_space['floor']}, Zone {nearest_space['zone']}, Spot {nearest_space['space_number']}",
+                "x": nearest_space["x_coordinate"],
+                "y": nearest_space["y_coordinate"]
+            },
+            navigation={
+                "directions": directions,
+                "distance": round(calculate_distance(0, 0, nearest_space["x_coordinate"], nearest_space["y_coordinate"]), 2)
+            }
+        )
+    
+    else:  # exit
+        # Find active entry log
+        active_log = await db.entry_exit_logs.find_one({
+            "vehicle_number": vehicle["license_plate"],
+            "location_id": scan_data.location_id,
+            "exit_time": None
+        })
+        
+        if not active_log:
+            return RFIDScanResponse(
+                success=False,
+                message="No active parking session found"
+            )
+        
+        # Calculate duration and amount
+        entry_time = datetime.fromisoformat(active_log["entry_time"])
+        exit_time = datetime.now(timezone.utc)
+        duration = int((exit_time - entry_time).total_seconds() / 60)
+        amount = max(5, duration * 0.1)  # $5 minimum or $0.1 per minute
+        
+        # Update log
+        await db.entry_exit_logs.update_one(
+            {"id": active_log["id"]},
+            {"$set": {
+                "exit_time": exit_time.isoformat(),
+                "duration": duration,
+                "amount": round(amount, 2)
+            }}
+        )
+        
+        # Update space status
+        await db.parking_spaces.update_one(
+            {"id": active_log["space_id"]},
+            {"$set": {
+                "is_occupied": False,
+                "vehicle_number": None,
+                "customer_id": None,
+                "status": "available"
+            }}
+        )
+        
+        # Update location occupied count
+        await db.parking_locations.update_one(
+            {"id": scan_data.location_id},
+            {"$inc": {"occupied_spaces": -1}}
+        )
+        
+        return RFIDScanResponse(
+            success=True,
+            message=f"Thank you {customer['name']}! Total: ${round(amount, 2)} for {duration} minutes",
+            navigation={
+                "duration_minutes": duration,
+                "amount": round(amount, 2)
+            }
+        )
+
+# ============ FIND MY CAR ROUTE ============
+
+@api_router.get("/parking/my-car/{location_id}")
+async def find_my_car(location_id: str, current_user: dict = Depends(get_current_user)):
+    """Find where customer's car is parked"""
+    if current_user.get("type") != "customer":
+        raise HTTPException(status_code=403, detail="Only customers can use this feature")
+    
+    # Find active parking session
+    active_log = await db.entry_exit_logs.find_one({
+        "customer_id": current_user["id"],
+        "location_id": location_id,
+        "exit_time": None
+    })
+    
+    if not active_log:
+        raise HTTPException(status_code=404, detail="No active parking session found at this location")
+    
+    # Get space details
+    space = await db.parking_spaces.find_one({"id": active_log["space_id"]}, {"_id": 0})
+    
+    if not space:
+        raise HTTPException(status_code=404, detail="Parking space not found")
+    
+    # Calculate route from entry (0,0) to car
+    distance = calculate_distance(0, 0, space["x_coordinate"], space["y_coordinate"])
+    
+    return {
+        "found": True,
+        "space_number": space["space_number"],
+        "floor": space["floor"],
+        "zone": space["zone"],
+        "location": f"Floor {space['floor']}, Zone {space['zone']}, Spot {space['space_number']}",
+        "coordinates": {
+            "x": space["x_coordinate"],
+            "y": space["y_coordinate"]
+        },
+        "directions": f"Your car is parked on Floor {space['floor']}, Zone {space['zone']}, Spot {space['space_number']}",
+        "distance_from_entrance": round(distance, 2),
+        "vehicle_number": active_log["vehicle_number"],
+        "parked_since": active_log["entry_time"]
+    }
+
+# ============ PARKING MAP ROUTE ============
+
+@api_router.get("/parking/map/{location_id}")
+async def get_parking_map(location_id: str, current_user: dict = Depends(get_current_user)):
+    """Get visual parking map with all spaces"""
+    location = await db.parking_locations.find_one({"id": location_id}, {"_id": 0})
+    if not location:
+        raise HTTPException(status_code=404, detail="Location not found")
+    
+    spaces = await db.parking_spaces.find({"location_id": location_id}, {"_id": 0}).to_list(10000)
+    
+    # Group by floor and zone
+    map_data = {}
+    for space in spaces:
+        floor = space["floor"]
+        zone = space["zone"]
+        
+        if floor not in map_data:
+            map_data[floor] = {}
+        if zone not in map_data[floor]:
+            map_data[floor][zone] = []
+        
+        # Check if this is customer's car
+        is_my_car = False
+        if current_user.get("type") == "customer" and space.get("customer_id") == current_user["id"]:
+            is_my_car = True
+        
+        map_data[floor][zone].append({
+            "space_number": space["space_number"],
+            "status": space["status"],
+            "is_occupied": space["is_occupied"],
+            "x": space["x_coordinate"],
+            "y": space["y_coordinate"],
+            "is_my_car": is_my_car
+        })
+    
+    return {
+        "location": location,
+        "map": map_data,
+        "total_spaces": len(spaces),
+        "occupied": sum(1 for s in spaces if s["is_occupied"]),
+        "available": sum(1 for s in spaces if not s["is_occupied"])
+    }
+
 # ============ TENANT ROUTES ============
 
 @api_router.get("/tenants/me", response_model=Tenant)
@@ -278,7 +692,6 @@ async def create_user(user_data: UserCreate, current_user: dict = Depends(get_cu
     if current_user.get("type") != "tenant":
         raise HTTPException(status_code=403, detail="Only tenants can create users")
     
-    # Check if user exists
     existing = await db.users.find_one({"email": user_data.email})
     if existing:
         raise HTTPException(status_code=400, detail="Email already registered")
@@ -294,8 +707,6 @@ async def create_user(user_data: UserCreate, current_user: dict = Depends(get_cu
     }
     
     await db.users.insert_one(user)
-    
-    # Remove password_hash from response
     user.pop("password_hash")
     return user
 
@@ -327,23 +738,64 @@ async def create_location(location_data: ParkingLocationCreate, current_user: di
         "country": location_data.country,
         "total_spaces": location_data.total_spaces,
         "occupied_spaces": 0,
+        "floors": location_data.floors,
+        "zones_per_floor": location_data.zones_per_floor,
         "created_at": datetime.now(timezone.utc).isoformat()
     }
     
     await db.parking_locations.insert_one(location)
     
-    # Initialize parking spaces
+    # Initialize parking spaces with floor and zone layout
     spaces = []
-    for i in range(1, location_data.total_spaces + 1):
+    spaces_per_zone = location_data.total_spaces // (location_data.floors * location_data.zones_per_floor)
+    space_number = 1
+    
+    for floor in range(1, location_data.floors + 1):
+        for zone_num in range(location_data.zones_per_floor):
+            zone = get_zone_name(zone_num)
+            for i in range(spaces_per_zone):
+                # Create a grid layout for coordinates
+                row = i // 10
+                col = i % 10
+                x = zone_num * 50 + col * 5
+                y = floor * 50 + row * 5
+                
+                space = {
+                    "id": str(uuid.uuid4()),
+                    "location_id": location["id"],
+                    "space_number": space_number,
+                    "floor": floor,
+                    "zone": zone,
+                    "x_coordinate": float(x),
+                    "y_coordinate": float(y),
+                    "is_occupied": False,
+                    "vehicle_number": None,
+                    "customer_id": None,
+                    "status": "available"
+                }
+                spaces.append(space)
+                space_number += 1
+    
+    # Add remaining spaces to first zone if any
+    remaining = location_data.total_spaces - len(spaces)
+    for i in range(remaining):
+        row = (spaces_per_zone + i) // 10
+        col = (spaces_per_zone + i) % 10
         space = {
             "id": str(uuid.uuid4()),
             "location_id": location["id"],
-            "space_number": i,
+            "space_number": space_number,
+            "floor": 1,
+            "zone": "A",
+            "x_coordinate": float(col * 5),
+            "y_coordinate": float(row * 5),
             "is_occupied": False,
             "vehicle_number": None,
+            "customer_id": None,
             "status": "available"
         }
         spaces.append(space)
+        space_number += 1
     
     if spaces:
         await db.parking_spaces.insert_many(spaces)
@@ -366,6 +818,24 @@ async def get_location(location_id: str, current_user: dict = Depends(get_curren
     if not location:
         raise HTTPException(status_code=404, detail="Location not found")
     return location
+
+@api_router.put("/spaces/{space_id}/coordinates")
+async def update_space_coordinates(space_id: str, update: ParkingSpaceUpdate, current_user: dict = Depends(get_current_user)):
+    """Update space coordinates from blueprint scanning"""
+    if current_user.get("type") not in ["tenant", "user"]:
+        raise HTTPException(status_code=403, detail="Not authorized")
+    
+    update_data = {k: v for k, v in update.model_dump().items() if v is not None}
+    
+    if not update_data:
+        raise HTTPException(status_code=400, detail="No update data provided")
+    
+    result = await db.parking_spaces.update_one({"id": space_id}, {"$set": update_data})
+    
+    if result.modified_count == 0:
+        raise HTTPException(status_code=404, detail="Space not found")
+    
+    return {"message": "Space updated successfully"}
 
 # ============ PARKING SPACE ROUTES ============
 
@@ -392,7 +862,6 @@ async def get_location_availability(location_id: str):
 
 @api_router.post("/customers", response_model=Customer)
 async def create_customer(customer_data: CustomerCreate):
-    # Check if customer exists
     existing = await db.customers.find_one({"email": customer_data.email})
     if existing:
         return existing
@@ -410,14 +879,13 @@ async def create_customer(customer_data: CustomerCreate):
 
 @api_router.get("/customers", response_model=List[Customer])
 async def get_customers(current_user: dict = Depends(get_current_user)):
-    customers = await db.customers.find({}, {"_id": 0}).to_list(1000)
+    customers = await db.customers.find({}, {"_id": 0, "password_hash": 0}).to_list(1000)
     return customers
 
 # ============ BOOKING ROUTES ============
 
 @api_router.post("/bookings", response_model=Booking)
 async def create_booking(booking_data: BookingCreate):
-    # Find an available space
     space = await db.parking_spaces.find_one({
         "location_id": booking_data.location_id,
         "is_occupied": False,
@@ -442,7 +910,6 @@ async def create_booking(booking_data: BookingCreate):
     
     await db.bookings.insert_one(booking)
     
-    # Update space status
     await db.parking_spaces.update_one(
         {"id": space["id"]},
         {"$set": {"status": "reserved", "vehicle_number": booking_data.vehicle_number}}
@@ -478,13 +945,11 @@ async def log_entry(log_data: EntryExitLogCreate, current_user: dict = Depends(g
     
     await db.entry_exit_logs.insert_one(log)
     
-    # Update space status
     await db.parking_spaces.update_one(
         {"id": log_data.space_id},
         {"$set": {"is_occupied": True, "vehicle_number": log_data.vehicle_number, "status": "occupied"}}
     )
     
-    # Update location occupied count
     await db.parking_locations.update_one(
         {"id": log_data.location_id},
         {"$inc": {"occupied_spaces": 1}}
@@ -508,13 +973,11 @@ async def log_exit(log_id: str, amount: float, current_user: dict = Depends(get_
         {"$set": {"exit_time": exit_time, "duration": duration, "amount": amount}}
     )
     
-    # Update space status
     await db.parking_spaces.update_one(
         {"id": log["space_id"]},
         {"$set": {"is_occupied": False, "vehicle_number": None, "status": "available"}}
     )
     
-    # Update location occupied count
     await db.parking_locations.update_one(
         {"id": log["location_id"]},
         {"$inc": {"occupied_spaces": -1}}
@@ -529,7 +992,6 @@ async def get_logs(current_user: dict = Depends(get_current_user)):
     else:
         tenant_id = current_user.get("tenant_id")
     
-    # Get all locations for this tenant
     locations = await db.parking_locations.find({"tenant_id": tenant_id}, {"id": 1, "_id": 0}).to_list(1000)
     location_ids = [loc["id"] for loc in locations]
     
@@ -545,7 +1007,6 @@ async def get_dashboard_stats(current_user: dict = Depends(get_current_user)):
     else:
         tenant_id = current_user.get("tenant_id")
     
-    # Get all locations for this tenant
     locations = await db.parking_locations.find({"tenant_id": tenant_id}, {"_id": 0}).to_list(1000)
     location_ids = [loc["id"] for loc in locations]
     
@@ -555,17 +1016,14 @@ async def get_dashboard_stats(current_user: dict = Depends(get_current_user)):
     available_spaces = total_spaces - occupied_spaces
     occupancy_rate = round((occupied_spaces / total_spaces * 100) if total_spaces > 0 else 0, 2)
     
-    # Calculate revenue
     all_logs = await db.entry_exit_logs.find({"location_id": {"$in": location_ids}}, {"_id": 0}).to_list(10000)
     total_revenue = sum(log.get("amount", 0) for log in all_logs if log.get("exit_time"))
     
-    # Today's data
     today = datetime.now(timezone.utc).date().isoformat()
     today_logs = [log for log in all_logs if log.get("entry_time", "").startswith(today)]
     total_cars_today = len(today_logs)
     revenue_today = sum(log.get("amount", 0) for log in today_logs if log.get("exit_time"))
     
-    # This month's data
     current_month = datetime.now(timezone.utc).strftime("%Y-%m")
     month_logs = [log for log in all_logs if log.get("entry_time", "").startswith(current_month)]
     revenue_this_month = sum(log.get("amount", 0) for log in month_logs if log.get("exit_time"))
@@ -589,11 +1047,9 @@ async def get_revenue_trend(current_user: dict = Depends(get_current_user)):
     else:
         tenant_id = current_user.get("tenant_id")
     
-    # Get all locations for this tenant
     locations = await db.parking_locations.find({"tenant_id": tenant_id}, {"_id": 0}).to_list(1000)
     location_ids = [loc["id"] for loc in locations]
     
-    # Get last 7 days revenue
     all_logs = await db.entry_exit_logs.find({"location_id": {"$in": location_ids}}, {"_id": 0}).to_list(10000)
     
     revenue_by_date = {}
@@ -616,7 +1072,6 @@ async def get_revenue_trend(current_user: dict = Depends(get_current_user)):
 
 @api_router.post("/iot/update")
 async def iot_device_update(update: IoTDeviceUpdate):
-    """Simulates IoT device updating space occupancy"""
     space = await db.parking_spaces.find_one({
         "location_id": update.location_id,
         "space_number": update.space_number
@@ -625,7 +1080,6 @@ async def iot_device_update(update: IoTDeviceUpdate):
     if not space:
         raise HTTPException(status_code=404, detail="Space not found")
     
-    # Update space
     await db.parking_spaces.update_one(
         {"id": space["id"]},
         {"$set": {
@@ -635,7 +1089,6 @@ async def iot_device_update(update: IoTDeviceUpdate):
         }}
     )
     
-    # Update location count
     if update.is_occupied and not space["is_occupied"]:
         await db.parking_locations.update_one(
             {"id": update.location_id},
@@ -649,17 +1102,15 @@ async def iot_device_update(update: IoTDeviceUpdate):
     
     return {"message": "Space updated successfully"}
 
-# ============ PUBLIC ROUTES (for customers) ============
+# ============ PUBLIC ROUTES ============
 
 @api_router.get("/public/locations", response_model=List[ParkingLocation])
 async def get_public_locations():
-    """Public endpoint for customers to view all locations"""
     locations = await db.parking_locations.find({}, {"_id": 0}).to_list(1000)
     return locations
 
 @api_router.get("/public/locations/{location_id}/availability")
 async def get_public_availability(location_id: str):
-    """Public endpoint for customers to check availability"""
     total = await db.parking_spaces.count_documents({"location_id": location_id})
     available = await db.parking_spaces.count_documents({"location_id": location_id, "is_occupied": False, "status": "available"})
     
