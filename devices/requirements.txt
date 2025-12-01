@@ -1,0 +1,22 @@
+# Python dependencies for IoT devices
+requests==2.31.0
+
+# Optional: For actual hardware integration
+# Uncomment based on your hardware:
+
+# For Raspberry Pi GPIO
+# RPi.GPIO==0.7.1
+
+# For RFID (RC522)
+# mfrc522==0.0.7
+# spidev==3.6
+
+# For Camera/Computer Vision
+# opencv-python==4.8.1
+# numpy==1.24.3
+
+# For Serial Communication (Arduino, ESP32)
+# pyserial==3.5
+
+# For MQTT (alternative to HTTP)
+# paho-mqtt==1.6.1
