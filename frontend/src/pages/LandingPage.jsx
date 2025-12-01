@@ -21,17 +21,17 @@ const LandingPage = () => {
             <div className="flex items-center space-x-4">
               <Button
                 variant="ghost"
-                onClick={() => navigate("/booking")}
-                data-testid="nav-booking-btn"
+                onClick={() => navigate("/customer/register")}
+                data-testid="nav-customer-register-btn"
               >
-                Book Parking
+                Customer Portal
               </Button>
               <Button
                 variant="outline"
                 onClick={() => navigate("/login")}
                 data-testid="nav-login-btn"
               >
-                Login
+                Tenant Login
               </Button>
               <Button
                 onClick={() => navigate("/register")}
