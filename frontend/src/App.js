@@ -108,6 +108,16 @@ function App() {
             }
           />
           <Route
+            path="/blueprint/:locationId"
+            element={
+              isAuthenticated && (userType === "tenant" || userType === "user") ? (
+                <BlueprintViewer />
+              ) : (
+                <Navigate to="/login" />
+              )
+            }
+          />
+          <Route
             path="/logs"
             element={
               isAuthenticated && (userType === "tenant" || userType === "user") ? (
