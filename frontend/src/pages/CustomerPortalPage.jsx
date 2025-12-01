@@ -99,6 +99,15 @@ const CustomerPortalPage = ({ onLogout }) => {
               </span>
             </div>
             <div className="flex items-center space-x-4">
+              <Button
+                variant="outline"
+                onClick={() => navigate("/customer/rfid-scan")}
+                className="text-cyan-600 hover:text-cyan-700"
+                data-testid="rfid-scan-btn"
+              >
+                <Car className="h-4 w-4 mr-2" />
+                RFID Scan
+              </Button>
               <span className="text-sm text-gray-600">Welcome, {customer?.name}</span>
               <Button
                 variant="ghost"
