@@ -269,23 +269,34 @@ const LocationsPage = ({ onLogout }) => {
                             {location.city}, {location.country}
                           </p>
                         </div>
-                        <div className="flex justify-between items-center pt-3 border-t">
-                          <div>
-                            <p className="text-sm text-gray-600">Total Spaces</p>
-                            <p className="text-2xl font-bold">{location.total_spaces}</p>
+                        <div className="space-y-3">
+                          <div className="flex justify-between items-center pt-3 border-t">
+                            <div>
+                              <p className="text-sm text-gray-600">Total Spaces</p>
+                              <p className="text-2xl font-bold">{location.total_spaces}</p>
+                            </div>
+                            <div>
+                              <p className="text-sm text-gray-600">Occupied</p>
+                              <p className="text-2xl font-bold text-red-600">
+                                {location.occupied_spaces || 0}
+                              </p>
+                            </div>
+                            <div>
+                              <p className="text-sm text-gray-600">Available</p>
+                              <p className="text-2xl font-bold text-green-600">
+                                {location.total_spaces - (location.occupied_spaces || 0)}
+                              </p>
+                            </div>
                           </div>
-                          <div>
-                            <p className="text-sm text-gray-600">Occupied</p>
-                            <p className="text-2xl font-bold text-red-600">
-                              {location.occupied_spaces || 0}
-                            </p>
-                          </div>
-                          <div>
-                            <p className="text-sm text-gray-600">Available</p>
-                            <p className="text-2xl font-bold text-green-600">
-                              {location.total_spaces - (location.occupied_spaces || 0)}
-                            </p>
-                          </div>
+                          <Button
+                            variant="outline"
+                            className="w-full"
+                            onClick={() => navigate(`/blueprint/${location.id}`)}
+                            data-testid="view-blueprint-btn"
+                          >
+                            <MapPin className="h-4 w-4 mr-2" />
+                            View Blueprint & Controls
+                          </Button>
                         </div>
                       </div>
                     </CardContent>
